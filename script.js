@@ -37,6 +37,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initBeforeAfterSlider();
   initMeasurementCalculator();
   initFaqAccordion();
+  initFloatingCta();
 });
 
 /* ==========================================================================
@@ -185,6 +186,26 @@ function initNavbar() {
     if (e.key === 'Escape' && isOpen()) closeSidebar();
   });
 
+  // Focus trap: Tab/Shift+Tab berputar di dalam drawer selama terbuka
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || !isOpen()) return;
+    const focusables = mobileMenu.querySelectorAll('a[href], button:not([disabled])');
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!mobileMenu.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+
   // Tutup otomatis saat layar melebar ke mode desktop
   if (window.matchMedia) {
     const desktopMq = window.matchMedia('(min-width: 1280px)');
@@ -247,6 +268,7 @@ function initPriceCalculator() {
   const summaryList = document.getElementById('calcSummaryList');
   const waBtn = document.getElementById('calcWaBtn');
   const discountNote = document.getElementById('calcDiscountNote');
+  const priceLine = document.getElementById('calcSelectedPrice');
 
   // Satu sumber harga: label di HTML disinkronkan dari data JS
   if (serviceSelect) {
@@ -267,14 +289,20 @@ function initPriceCalculator() {
   }
 
   function readQty() {
-    const raw = parseInt(qtyInput ? qtyInput.value : 1, 10);
-    return Math.min(MAX_QTY, Math.max(1, Number.isNaN(raw) ? 1 : raw));
+    // valueAsNumber mengikuti aturan input number di browser (mis. "2e1" = 20)
+    const n = qtyInput ? qtyInput.valueAsNumber : 1;
+    const raw = Number.isFinite(n) ? Math.floor(n) : 1;
+    return Math.min(MAX_QTY, Math.max(1, raw));
   }
 
   function calculate() {
     if (!serviceSelect) return;
     const qty = readQty();
     const service = SERVICE_PRICES[serviceSelect.value] || { name: 'Pilih Layanan', price: 0 };
+
+    if (priceLine) {
+      priceLine.textContent = service.price ? `Tarif dasar: ${formatRupiah(service.price)} per pcs` : '';
+    }
 
     const baseTotal = service.price * qty;
     const discount = (QTY_DISCOUNT.rate > 0 && qty >= QTY_DISCOUNT.minQty)
@@ -346,6 +374,17 @@ function initPriceCalculator() {
     });
   }
   addonsCheckboxes.forEach(cb => cb.addEventListener('change', calculate));
+
+  // Tombol "Hitung biaya" pada kartu layanan: pilih layanan lalu biarkan anchor menggulir ke kalkulator
+  document.querySelectorAll('[data-calc-service]').forEach(link => {
+    link.addEventListener('click', () => {
+      const id = link.dataset.calcService;
+      if (serviceSelect && SERVICE_PRICES[id]) {
+        serviceSelect.value = id;
+        calculate();
+      }
+    });
+  });
 
   calculate();
 }
@@ -518,17 +557,41 @@ function initBeforeAfterSlider() {
     return ((e.clientX - rect.left) / rect.width) * 100;
   };
 
+  // Mouse: klik langsung memindahkan pembatas. Sentuh: baru bergerak setelah
+  // geseran horizontal yang jelas, supaya menggulir halaman tidak menggeser slider.
   let dragging = false;
+  let pendingTouch = null;
+
   container.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') {
+      pendingTouch = { x: e.clientX, y: e.clientY };
+      return;
+    }
     dragging = true;
     setPos(posFromEvent(e));
   });
+
   window.addEventListener('pointermove', (e) => {
+    if (pendingTouch) {
+      const dx = Math.abs(e.clientX - pendingTouch.x);
+      const dy = Math.abs(e.clientY - pendingTouch.y);
+      if (dx > 8 && dx > dy) {
+        dragging = true;
+        pendingTouch = null;
+        setPos(posFromEvent(e));
+      }
+      return;
+    }
     if (dragging) setPos(posFromEvent(e));
   });
-  ['pointerup', 'pointercancel'].forEach(type => {
-    window.addEventListener(type, () => { dragging = false; });
-  });
+
+  const endDrag = (e) => {
+    // Ketukan singkat (tanpa geseran) tetap memindahkan pembatas
+    if (pendingTouch && e.type === 'pointerup') setPos(posFromEvent(e));
+    pendingTouch = null;
+    dragging = false;
+  };
+  ['pointerup', 'pointercancel'].forEach(type => window.addEventListener(type, endDrag));
 
   // Kontrol keyboard: panah kiri/kanan, Home/End, Shift = langkah lebih besar
   handle.addEventListener('keydown', (e) => {
@@ -580,13 +643,50 @@ function initMeasurementCalculator() {
   const sizeText = document.getElementById('suggestedSizeText');
   const detailText = document.getElementById('suggestedDetailText');
   const copyBtn = document.getElementById('copyMeasureBtn');
+  const errorText = document.getElementById('measureError');
+
+  // Rentang lingkar pinggang yang masuk akal untuk celana dewasa
+  const RANGE = { cm: [50, 200], inch: [20, 80] };
+  const unitLabel = (u) => (u === 'cm' ? 'cm' : 'inci');
+
+  function showError(msg) {
+    if (errorText) {
+      errorText.textContent = msg;
+      errorText.classList.toggle('hidden', !msg);
+    }
+    if (waistInput) {
+      if (msg) waistInput.setAttribute('aria-invalid', 'true');
+      else waistInput.removeAttribute('aria-invalid');
+    }
+  }
+
+  // Mengembalikan angka valid, atau null (dan menampilkan pesan bila ada isi tak valid)
+  function readWaist() {
+    if (!waistInput) return null;
+    const unit = unitSelect ? unitSelect.value : 'cm';
+    const [lo, hi] = RANGE[unit];
+    waistInput.min = String(lo);
+    waistInput.max = String(hi);
+
+    if (waistInput.value.trim() === '') {
+      showError('');
+      return null;
+    }
+    const waist = waistInput.valueAsNumber;
+    if (!Number.isFinite(waist) || waist < lo || waist > hi) {
+      showError(`Masukkan lingkar pinggang antara ${lo} dan ${hi} ${unitLabel(unit)}.`);
+      return null;
+    }
+    showError('');
+    return waist;
+  }
 
   function calculateSize() {
     if (!waistInput || !sizeText) return;
-    const waist = parseFloat(waistInput.value) || 0;
     const unit = unitSelect ? unitSelect.value : 'cm';
+    const waist = readWaist();
 
-    if (waist <= 0) {
+    if (waist === null) {
       if (resultCard) resultCard.classList.add('hidden');
       return;
     }
@@ -608,9 +708,11 @@ function initMeasurementCalculator() {
 
   if (copyBtn) {
     copyBtn.addEventListener('click', async () => {
-      const waist = waistInput ? waistInput.value.trim() : '';
-      if (!waist) {
-        showToast('Isi lingkar pinggang dulu ya, lalu salin catatannya.');
+      const waist = readWaist();
+      if (waist === null) {
+        showToast(waistInput && waistInput.value.trim() !== ''
+          ? 'Lingkar pinggang belum valid. Periksa angkanya dulu ya.'
+          : 'Isi lingkar pinggang dulu ya, lalu salin catatannya.');
         if (waistInput) waistInput.focus();
         return;
       }
@@ -666,6 +768,36 @@ function initFaqAccordion() {
       }
     });
   });
+
+  // Tinggi diset dalam piksel saat dibuka; hitung ulang jika lebar layar berubah
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      document.querySelectorAll('.faq-item.active .faq-content').forEach(c => {
+        c.style.maxHeight = c.scrollHeight + 'px';
+      });
+    }, 120);
+  });
+}
+
+/* ==========================================================================
+   7b. Floating WhatsApp CTA: sembunyi saat footer terlihat (tidak menutupi tautan)
+   ========================================================================== */
+function initFloatingCta() {
+  const box = document.getElementById('waFloating');
+  const footer = document.querySelector('footer');
+  if (!box || !footer || !('IntersectionObserver' in window)) return;
+
+  const observer = new IntersectionObserver(([entry]) => {
+    const hide = entry.isIntersecting;
+    box.classList.toggle('opacity-0', hide);
+    box.classList.toggle('pointer-events-none', hide);
+    box.setAttribute('aria-hidden', String(hide));
+    if (hide) box.setAttribute('inert', '');
+    else box.removeAttribute('inert');
+  }, { threshold: 0.05 });
+  observer.observe(footer);
 }
 
 /* ==========================================================================
